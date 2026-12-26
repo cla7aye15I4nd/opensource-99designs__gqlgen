@@ -133,38 +133,74 @@ type (
 
 type Status int
 
+// AddUpload stores upload in p.Variables at path, one of the paths that a multipart
+// request's map field lists for the file part named key, such as "variables.input.files.0".
+//
+// The multipart request spec has clients send a placeholder, usually null, at each file's
+// position in operations, and AddUpload replaces it. When the last segment of path names an
+// object key that operations lacks, AddUpload adds the key, as the spec's reference server
+// graphql-upload does; for the same reason it creates p.Variables when operations has no
+// variables and path puts the file directly in it. Every earlier segment must already
+// exist. It returns an error, leaving p.Variables unchanged, when path doesn't start with
+// "variables.", when a segment before the last is missing or null, or when a segment is
+// out of range or of the wrong type.
 func (p *RawParams) AddUpload(upload Upload, key, path string) *gqlerror.Error {
 	if !strings.HasPrefix(path, "variables.") {
 		return gqlerror.Errorf("invalid operations paths for key %s", key)
 	}
 
-	var ptr any = p.Variables
+	// Walk a stand-in for a nil p.Variables, and keep it only once the upload is stored in
+	// it, so a failed path leaves p.Variables nil.
+	variables := p.Variables
+	if variables == nil {
+		variables = map[string]any{}
+	}
+	var ptr any = variables
 	parts := strings.Split(path, ".")
 
 	// skip the first part (variables) because we started there
-	for i, p := range parts[1:] {
+	for i, part := range parts[1:] {
 		last := i == len(parts)-2
 		if ptr == nil {
 			return gqlerror.Errorf(
-				"path is missing \"variables.\" prefix, key: %s, path: %s",
+				"invalid operations path for key %s, path: %s: %s is null",
 				key,
 				path,
+				strings.Join(parts[:i+1], "."),
 			)
 		}
-		if index, parseNbrErr := strconv.Atoi(p); parseNbrErr == nil {
+		if index, parseNbrErr := strconv.Atoi(part); parseNbrErr == nil {
+			values, ok := ptr.([]any)
+			if !ok || index < 0 || index >= len(values) {
+				return gqlerror.Errorf("invalid operations path for key %s, path: %s", key, path)
+			}
 			if last {
-				ptr.([]any)[index] = upload
+				values[index] = upload
 			} else {
-				ptr = ptr.([]any)[index]
+				ptr = values[index]
 			}
 		} else {
+			values, ok := ptr.(map[string]any)
+			if !ok {
+				return gqlerror.Errorf("invalid operations path for key %s, path: %s", key, path)
+			}
 			if last {
-				ptr.(map[string]any)[p] = upload
+				values[part] = upload
 			} else {
-				ptr = ptr.(map[string]any)[p]
+				value, found := values[part]
+				if !found {
+					return gqlerror.Errorf(
+						"invalid operations path for key %s, path: %s: %s not found",
+						key,
+						path,
+						strings.Join(parts[:i+2], "."),
+					)
+				}
+				ptr = value
 			}
 		}
 	}
 
+	p.Variables = variables
 	return nil
 }
